@@ -2,7 +2,7 @@
 
 An MCP (Model Context Protocol) server that exposes [LaborLens](https://laborlens.fyi) — a U.S. Department of Labor prevailing wage (PWD), PERM labor certification, and H-1B LCA search tool, with OFLC prevailing wage levels, USCIS H-1B approvals, I-140 statistics and H-1B lottery results — as tools for Claude and other MCP-compatible AI assistants.
 
-![LaborLens MCP in action](screenshot.png)
+![LaborLens MCP in the MCP Inspector: estimate_h1b_lottery_odds for a $180k software developer in San Jose with a U.S. master's](screenshot.png)
 
 ## Tools
 
