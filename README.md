@@ -1,10 +1,12 @@
 # LaborLens MCP
 
-An MCP (Model Context Protocol) server that exposes [LaborLens](https://laborlens.fyi) — a U.S. Department of Labor prevailing wage (PWD), PERM labor certification, and H-1B LCA search tool — as tools for Claude and other MCP-compatible AI assistants.
+An MCP (Model Context Protocol) server that exposes [LaborLens](https://laborlens.fyi) — a U.S. Department of Labor prevailing wage (PWD), PERM labor certification, and H-1B LCA search tool, with OFLC prevailing wage levels, USCIS H-1B approvals, I-140 statistics and H-1B lottery results — as tools for Claude and other MCP-compatible AI assistants.
 
 ![LaborLens MCP in action](screenshot.png)
 
 ## Tools
+
+### DOL cases and employers
 
 | Tool | Description |
 |---|---|
@@ -19,8 +21,33 @@ An MCP (Model Context Protocol) server that exposes [LaborLens](https://laborlen
 | `get_employer_profile` | Employer summary: filings per year, top jobs, wages, worksites, metros, combined names |
 | `get_map_options` | Years and occupations available for the wage map |
 | `get_wage_map` | Filings and median wages by state and metro area, per year and occupation |
+| `get_local_wage_map` | One state's filings and median wages by county, city and ZIP code |
 
-All three case searches accept the same filters: employer name prefix (`company`), exact reported name (`employer`), employer identity (`employer_group`, the `groupId` from `search_employers` — covers every spelling and former name), employer `location`, `worksite` / `worksite_state`, `case_number`, `job_title`, decision/determination year, `received_year`, plus `sort` and pagination. By default results return immediately with `hasNextPage`; pass `exact_total: true` for `totalCount`.
+### OFLC prevailing wage levels
+
+| Tool | Description |
+|---|---|
+| `search_occupations` | Find SOC codes by code or title words |
+| `suggest_occupations_for_job_title` | SOC codes employers used for a job title on recent H-1B LCAs |
+| `search_wage_places` | Find a ZIP code, county or OFLC wage area to look up |
+| `get_prevailing_wage_levels` | Levels I–IV (ALC and ACWIA/EDC) for an occupation and place; which level a salary meets |
+| `compare_wage_areas` | An occupation's Levels I–IV in every wage area, optionally by state or against a salary |
+| `get_employer_h1b_pay` | An employer's recent certified H-1B offers for an occupation: wage percentiles and levels |
+| `get_case_wage_context` | A case's prevailing and offered wages against the OFLC levels |
+
+### USCIS data and the H-1B lottery
+
+| Tool | Description |
+|---|---|
+| `get_uscis_h1b_approvals` | H-1B petition approvals and denials (initial and continuing) by year, state, industry |
+| `list_uscis_h1b_petitioners` | Rank petitioners by approvals, denials or denial rate |
+| `compare_uscis_h1b_petitioners` | Up to 4 petitioners' yearly approvals and denials |
+| `get_uscis_h1b_breakdown` | Approvals and denials per state or per industry over a year range |
+| `get_i140_statistics` | I-140 receipts, approvals, denials and pending by quarter, state, country and category |
+| `get_h1b_lottery_results` | Registrations, selections and selection rates for each cap year |
+| `estimate_h1b_lottery_odds` | LaborLens's estimate of next year's selection chance by wage level and U.S. master's |
+
+The three case searches accept the same filters: employer name prefix (`company`), exact reported name (`employer`), employer identity (`employer_group`, the `groupId` from `search_employers` — covers every spelling and former name), employer `location`, `worksite` / `worksite_state`, `case_number`, `job_title`, decision/determination year, `received_year`, plus `sort` and pagination. By default results return immediately with `hasNextPage`; pass `exact_total: true` for `totalCount`.
 
 ## Requirements
 
@@ -64,4 +91,4 @@ Restart Claude Desktop after saving.
 
 ## Data Source
 
-Data comes from the [U.S. Department of Labor](https://www.dol.gov/agencies/eta/foreign-labor/performance) OFLC Performance Data disclosure files.
+Case data comes from the [U.S. Department of Labor](https://www.dol.gov/agencies/eta/foreign-labor/performance) OFLC Performance Data disclosure files; wage levels from the [OFLC wage tables](https://flag.dol.gov/wage-data/wage-data-downloads); H-1B approvals, I-140 statistics and lottery results from [USCIS](https://www.uscis.gov/tools/reports-and-studies). The lottery odds are LaborLens's own model, not USCIS figures.

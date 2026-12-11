@@ -1,7 +1,7 @@
 [project]
 name = "laborlens-mcp"
-version = "0.1.0"
-description = "MCP server exposing LaborLens DOL prevailing wage & PERM case search"
+version = "0.2.0"
+description = "MCP server exposing LaborLens: DOL PWD, PERM and H-1B LCA cases, OFLC wage levels, USCIS H-1B approvals, I-140 statistics and the H-1B lottery"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
