@@ -1,3 +1,4 @@
+import datetime as dt
 import math
 import os
 import re
@@ -48,6 +49,7 @@ mcp = MCPServer(
     instructions=(
         "Search U.S. Department of Labor disclosure data on laborlens.fyi: prevailing wage determinations (PWD), "
         "PERM labor certifications, and H-1B Labor Condition Applications (LCA); OFLC prevailing wage levels; "
+        "PWD and PERM processing times; employment-based Visa Bulletin cutoffs; "
         "USCIS H-1B petition approvals, I-140 statistics and H-1B lottery results. To research an employer, "
         "call search_employers first, then pass its groupId as employer_group to the case search tools so every "
         "reported spelling and former name of that employer is included, or open its profile with get_employer_profile. "
@@ -237,9 +239,22 @@ async def search_h1b_cases(
 async def get_case(case_id: str) -> dict[str, Any]:
     """Get every disclosed field for a PWD, PERM, or H-1B case by its _id from search results.
 
-    The response's _PROGRAM says which program the case belongs to.
+    The response's _PROGRAM says which program the case belongs to. For a decided PWD or PERM case,
+    _PROCESSING_TIMING compares its days from receipt to decision with the cases decided the same month.
     """
-    return await _get(f"/api/cases/{case_id}")
+    case = await _get(f"/api/cases/{case_id}")
+    program = case.get("_PROGRAM") if isinstance(case, dict) else None
+    if program in DECIDED_STATUSES:
+        received = _day(case.get("RECEIVED_DATE"))
+        decided = case.get("DECISION_DATE" if program == "perm" else "DETERMINATION_DATE")
+        if received and _day(decided):
+            processing = await _get("/api/processing-times")
+            if isinstance(processing, dict) and "error" not in processing:
+                timing = _case_timing(processing, program, case.get("CASE_STATUS"), case.get("VISA_CLASS"), decided,
+                                      (_day(decided) - received).days)
+                if timing:
+                    case["_PROCESSING_TIMING"] = timing
+    return case
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -305,9 +320,12 @@ async def get_employer_profile(slug: str, max_places: int = 15) -> dict[str, Any
 
     For each program it filed in (pwd, perm, h1b), summaries include: totalCount, filings per year
     (timeline), statuses, top job titles, employer and worksite locations, wage ranges by pay unit,
-    recent cases, and places (states and metro areas with filing counts and median wages, limited to
-    the top max_places of each). Also lists the reported names combined into this employer and why.
-    If ready is false, the summary is still being computed — retry shortly.
+    recent cases, places (states and metro areas with filing counts and median wages, limited to
+    the top max_places of each), pay (recent yearly salaries overall and by job title: 25th percentile,
+    median, 75th percentile) and, for PWD and PERM, processing (days from receipt to decision over the
+    last year next to the national figures). uscis has the USCIS H-1B approvals and denials by fiscal
+    year for the petitioner names linked to this employer. Also lists the reported names combined into
+    this employer and why. If ready is false, the summary is still being computed — retry shortly.
     """
     profile = await _get(f"/api/employers/{slug}")
     if not isinstance(profile, dict) or "error" in profile:
@@ -443,6 +461,7 @@ async def list_uscis_h1b_petitioners(
     industry: str = "",
     sort: UscisSort = "approvals",
     page: int = 1,
+    count_only: bool = False,
 ) -> dict[str, Any]:
     """Rank H-1B petitioners by USCIS approvals and denials, 25 per page.
 
@@ -450,12 +469,16 @@ async def list_uscis_h1b_petitioners(
     sort: "approvals" (default), "initial" (initial approvals), "denials", "denialRate", "name".
     Each petitioner has a key (use with compare_uscis_h1b_petitioners) and, when linked to a DOL employer,
     profile (a slug for get_employer_profile).
+    count_only: return only totalCount, the number of petitioners matching the filters (spellings of one
+    petitioner combined; with sort "denialRate", only those with enough decisions to rank).
     """
     params = {
         **_fy_range(fiscal_year, from_year, to_year),
         **_filters(q=query.strip(), state=state.upper(), industry=industry),
         "sort": sort, "page": max(page, 1),
     }
+    if count_only:
+        params["count"] = "only"
     return await _get("/api/uscis-h1b/employers", params)
 
 
@@ -687,7 +710,10 @@ async def estimate_h1b_lottery_odds(
     lottery, under LaborLens's harder / central / easier scenarios of registrations and selections.
 
     Give wage_level (1-4) directly, or annual_wage with soc (e.g. "15-1252") and place ("zip:95014",
-    "county:06085", "area:41940", or a bare ZIP) to find the level from the current OFLC table.
+    "county:06085", "area:41940", or a bare ZIP) to find the level from the current OFLC table. The
+    thresholds in effect when registration opens may differ: wage.preview2027 gives LaborLens's estimate of
+    the level under DOL's new wage rule (from February 9, 2027), and each scenario then adds the chance at
+    that estimated level.
     advanced_degree: whether the worker has a qualifying U.S. master's or higher; omit for both.
     registrations + selections together add a custom scenario.
     Without a level, returns the full matrix of chances by level. Only for cap-subject workers:
@@ -724,9 +750,14 @@ async def estimate_h1b_lottery_odds(
             "levelThresholds": [round(v) for v in ladder], "levelMet": met,
             "note": "Below Level I: the offer would not meet the prevailing wage; treated as Level I." if met == 0 else None,
         }
+        preview = _wage_preview(wages.get("release"), ladder, annual_wage)
+        if preview:
+            result["wage"]["preview2027"] = preview
     if wage_level is not None and wage_level not in LEVELS:
         return {"error": "wage_level must be 1, 2, 3 or 4."}
 
+    preview_met = result.get("wage", {}).get("preview2027", {}).get("levelMet")
+    preview_level = max(1, preview_met) if preview_met is not None else None
     cal = _calibrate(forecast, preliminary)
     per_person = forecast.get("beneficiariesPerRegistration", {}).get("value", 1)
     scenarios = list(forecast["scenarios"])
@@ -746,11 +777,18 @@ async def estimate_h1b_lottery_odds(
             }
             for d in degrees
         }
-        out.append({
+        entry = {
             "key": scenario["key"], "label": scenario.get("label"), "registrations": scenario["registrations"],
             "selections": scenario["selections"], "why": scenario.get("why"), "chancePercent": chances,
             "overallSelectedPercent": pct(odds["selectedTotal"] / (scenario["registrations"] * per_person)),
-        })
+        }
+        if preview_level and preview_level != wage_level:
+            entry["chancePercentAt2027EstimatedLevel"] = {
+                ("withUsMasters" if d else "withoutUsMasters"): {
+                    f"level{preview_level}": pct((odds["advanced"] if d else odds["regular"])[preview_level - 1])}
+                for d in degrees
+            }
+        out.append(entry)
     result.update({
         "wageLevel": wage_level,
         "scenarios": out,
@@ -774,6 +812,71 @@ async def estimate_h1b_lottery_odds(
 def _place_id(place: str) -> str:
     place = place.strip()
     return "zip:" + place if re.fullmatch(r"\d{5}", place) else place
+
+
+# DOL's final rule (91 FR, Dec. 11, 2026) resets the four levels from Feb. 9, 2027; DOL has not yet
+# published the revised tables. LaborLens estimates them from the July 2026 table only.
+WAGE_RULE_URL = "https://www.govinfo.gov/content/pkg/FR-2026-12-11/html/2026-25225.htm"
+
+
+def _round_half_up(value: float) -> int:
+    return math.floor(value + 0.5)
+
+
+def _normal_quantile(p: float) -> float:
+    """Winitzki's inverse error function approximation, scaled to a standard normal."""
+    log_tail = math.log(4 * p * (1 - p))
+    a = 0.147
+    term = 2 / (math.pi * a) + log_tail / 2
+    return math.copysign(1, p - 0.5) * math.sqrt(2 * (math.sqrt(term**2 - log_tail / a) - term)) if p != 0.5 else 0.0
+
+
+def _is_preview_baseline(release: dict[str, Any] | None) -> bool:
+    return bool(release) and release.get("id") == "OFLC_Wages_2026-27" and release.get("updatedOn") == "2026-07-01"
+
+
+def _estimate_wage_levels(yearly: list[float] | None) -> list[int] | None:
+    """LaborLens's estimate of the 2027 thresholds: fit a lognormal to the old Level I and IV endpoints
+    (means of the bottom third and upper two-thirds), then take the new rule's 34th and 88th percentiles
+    and divide the dollar gap in thirds (20 CFR 656.40(b)(2)(i))."""
+    if not yearly or len(yearly) != 4 or not all(
+        isinstance(v, (int, float)) and math.isfinite(v) and v > 0 and (i == 0 or v >= yearly[i - 1]) for i, v in enumerate(yearly)
+    ):
+        return None
+    lower, upper = yearly[0], yearly[3]
+    if lower == upper:
+        return None
+    mean = (lower + 2 * upper) / 3
+    sigma = _normal_quantile(1 / 3) - _normal_quantile(lower / (3 * mean))
+    quantile = lambda p: mean * math.exp(sigma * _normal_quantile(p) - sigma**2 / 2)
+    first, fourth = quantile(0.34), quantile(0.88)
+    step = (fourth - first) / 3
+    return [_round_half_up(v / 100) * 100 for v in (first, first + step, fourth - step, fourth)]
+
+
+def _wage_preview(release: dict[str, Any] | None, ladder: list[float] | None, annual_wage: float | None) -> dict[str, Any] | None:
+    if not _is_preview_baseline(release):
+        return None
+    projected = _estimate_wage_levels(ladder)
+    if not projected:
+        return None
+    preview: dict[str, Any] = {
+        "effective": "2027-02-09",
+        "estimatedThresholds": projected,
+        "change": [_round_half_up(p - c) for p, c in zip(projected, ladder)],
+        "note": "LaborLens estimate for planning only: DOL has not yet published the revised wage tables under "
+                "its final rule, scheduled to take effect February 9, 2027.",
+        "rule": WAGE_RULE_URL,
+    }
+    if annual_wage is not None:
+        met = _level_met(annual_wage, projected)
+        preview["levelMet"] = met
+        preview["next"] = None if met >= 4 else {
+            "level": met + 1, "yearly": projected[met], "raise": max(0, _round_half_up(projected[met] - annual_wage))}
+        if met == 0:
+            preview["belowLevelI"] = ("Below the estimated Level I. For the lottery this counts as one entry only if "
+                                      "another valid wage source supports the offer.")
+    return preview
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -824,6 +927,8 @@ async def get_prevailing_wage_levels(
     Returns the ALC table (all employers) and, where published, the ACWIA/EDC table (higher-education and
     research employers). annual_wage reports which level it meets and the raise to the next level.
     include_history adds every year's levels for the same place.
+    For the current 2026-27 table, preview2027 adds LaborLens's estimate of the thresholds under DOL's new
+    wage rule (from February 9, 2027) and, with annual_wage, the level that salary would meet then.
     """
     params = _filters(soc=soc.strip(), place=_place_id(place), year=wage_year.strip())
     result = await _get("/api/wages/lookup", params)
@@ -842,6 +947,10 @@ async def get_prevailing_wage_levels(
             assessment[table] = {"levelMet": met, "next": nxt}
         assessment["note"] = "levelMet 0 means below Level I."
         result["assessment"] = assessment
+    for table in ("alc", "edc"):
+        preview = _wage_preview(result.get("release"), (result.get(table) or {}).get("yearly"), annual_wage)
+        if preview:
+            result.setdefault("preview2027", {})[table] = preview
     return result
 
 
@@ -900,6 +1009,403 @@ async def get_case_wage_context(case_id: str) -> dict[str, Any]:
     case_id: the case's _id from search results.
     """
     return await _get(f"/api/wages/case/{case_id}")
+
+
+# ── PWD and PERM processing times ────────────────────────────────────────────
+# Ports of LaborLens's frontend readings (frontend/src/utils/processingTimes.js), so answers match
+# the /processing-times page. They read public figures; they are not a case's status.
+
+CaseType = Literal["perm", "pwd-perm", "pwd-h1b", "pwd-h2b", "pwd-cw1"]
+CASE_TYPES: dict[str, dict[str, str]] = {
+    "perm": {"label": "PERM labor certification", "program": "perm", "queue": "PERM"},
+    "pwd-perm": {"label": "Prevailing wage for a PERM case", "program": "pwd", "queue": "PERM"},
+    "pwd-h1b": {"label": "Prevailing wage for an H-1B case", "program": "pwd", "queue": "H-1B"},
+    "pwd-h2b": {"label": "Prevailing wage for an H-2B case", "program": "pwd", "queue": "H-2B"},
+    "pwd-cw1": {"label": "Prevailing wage for a CW-1 case", "program": "pwd", "queue": "CW-1"},
+}
+MONTH_DAYS = 365.25 / 12
+DECIDED_STATUSES = {"perm": {"CERTIFIED", "CERTIFIED-EXPIRED", "CERTIFIED - EXPIRED", "DENIED"}, "pwd": {"DETERMINATION ISSUED"}}
+
+
+def _day(value: Any) -> dt.date | None:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value[:10]):
+        return None
+    try:
+        return dt.date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _add_days(day: str, days: float) -> str:
+    return (dt.date.fromisoformat(day) + dt.timedelta(days=_round_half_up(days))).isoformat()
+
+
+def _days_between(start: str, end: str) -> int:
+    return (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days
+
+
+def _month_number(month: str) -> int:
+    year, number = month[:7].split("-")
+    return int(year) * 12 + int(number) - 1
+
+
+def _month_of(number: int) -> str:
+    return f"{number // 12}-{number % 12 + 1:02d}"
+
+
+def _latest_measured(months: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return next((m for m in reversed(months) if m.get("p50") is not None and not m.get("incomplete")), None)
+
+
+def _queue_pace(history: list[dict[str, Any]], queue: str, source: str) -> dict[str, Any] | None:
+    """Receipt months a PWD queue moved per calendar month between the oldest and newest FLAG snapshots."""
+    points = []
+    for entry in history or []:
+        row = next((r for r in entry.get("pwdQueues") or [] if r.get("queue") == queue), None)
+        if _day(entry.get("pwdAsOf")) and row and row.get(source):
+            points.append({"asOf": entry["pwdAsOf"], "month": row[source]})
+    if len(points) < 2:
+        return None
+    first, last = points[0], points[-1]
+    span = _days_between(first["asOf"], last["asOf"])
+    if span < 45:
+        return None
+    return {"monthsPerMonth": (_month_number(last["month"]) - _month_number(first["month"])) / (span / MONTH_DAYS),
+            "from": first, "to": last}
+
+
+def _perm_averages(data: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = ((data.get("flag") or {}).get("perm") or {}).get("averageDays") or []
+    review = [r for r in rows if re.search(r"analyst review", r.get("queue", ""), re.I)]
+    return sorted(review or rows, key=lambda r: r["periodDays"])
+
+
+def _processing_estimate(data: dict[str, Any], case_type: str, filed: str, source: str, today: str) -> dict[str, Any]:
+    kind = CASE_TYPES[case_type]
+    if not _day(filed):
+        return {"error": "filed_date must be a full date, YYYY-MM-DD."}
+    if filed > today:
+        return {"error": "filed_date must be on or before today."}
+    if filed < "2010-01-01":
+        return {"error": "filed_date must be in 2010 or later."}
+    elapsed = _days_between(filed, today)
+    months = (((data.get("disclosures") or {}).get(kind["program"]) or {}).get("queues") or {}).get(kind["queue"]) or []
+    basis = _latest_measured(months)
+    recent = basis and {
+        "decidedMonth": basis["month"], "casesMeasured": basis["measured"],
+        "days": {k: basis[k] for k in ("p25", "p50", "p75", "p90")},
+        "decisionBy": {"early(p25)": _add_days(filed, basis["p25"]), "typical(p50)": _add_days(filed, basis["p50"]),
+                       "late(p75)": _add_days(filed, basis["p75"]), "slow(p90)": _add_days(filed, basis["p90"])},
+    }
+    result: dict[str, Any] = {"caseType": kind["label"], "filed": filed, "today": today, "daysWaited": elapsed,
+                              "recentlyDecidedCases": recent, "dol": None, "overdue": bool(recent and elapsed > recent["days"]["p90"])}
+    if kind["program"] == "perm":
+        averages = _perm_averages(data)
+        latest = next((r for r in averages if r["periodDays"] == 30), averages[0] if averages else None)
+        if latest:
+            result["dol"] = {"asOf": data["flag"]["perm"].get("averageDaysAsOf"), "averageDays": averages,
+                             "days": latest["days"], "periodDays": latest["periodDays"], "expected": _add_days(filed, latest["days"])}
+        return result
+    pwd = (data.get("flag") or {}).get("pwd") or {}
+    processing = next((r for r in pwd.get("queues") or [] if r.get("queue") == kind["queue"]), {}).get(source)
+    if not processing:
+        return result
+    filed_month = filed[:7]
+    gap = _month_number(filed_month) - _month_number(processing)
+    remaining = next((r for r in pwd.get("remaining") or [] if r.get("queue") == kind["queue"]), {}).get("months") or []
+    pace = _queue_pace(data.get("history"), kind["queue"], source)
+    dol: dict[str, Any] = {
+        "asOf": pwd["asOf"], "processingReceiptMonth": processing, "wageSource": source, "filedMonth": filed_month,
+        "monthsAhead": gap, "position": "ahead" if gap > 0 else "current" if gap == 0 else "past",
+        "stillWaitingFromEarlierMonths": sum(r["count"] for r in remaining if r["month"] < filed_month) if remaining else None,
+        "stillWaitingFromSameMonth": next((r["count"] for r in remaining if r["month"] == filed_month), None),
+        "listedThrough": remaining[-1]["month"] if remaining else None,
+        "pace": pace,
+        "monthsBehind": _month_number(pwd["asOf"][:7]) - _month_number(processing),
+        "reach": None, "reachBasis": None,
+    }
+    if gap > 0:
+        moving = pace and pace["monthsPerMonth"] > 0.05
+        dol["reach"] = _add_days(pwd["asOf"], gap / (pace["monthsPerMonth"] if moving else 1) * MONTH_DAYS)
+        dol["reachBasis"] = ("at the pace the queue moved between FLAG pages" if moving
+                             else "if DOL stays the same number of months behind")
+    result["dol"] = dol
+    return result
+
+
+def _case_timing(data: dict[str, Any], program: str, status: Any, visa: Any, decided: Any, elapsed: int) -> dict[str, Any] | None:
+    """Where one decided case's days from receipt to decision sit among cases decided the same month."""
+    if program not in DECIDED_STATUSES or str(status or "").strip().upper() not in DECIDED_STATUSES[program]:
+        return None
+    if program == "perm":
+        queue = "PERM"
+    else:
+        v = str(visa or "").strip().upper()
+        queue = ("PERM" if v.startswith("PERM") else "H-1B" if re.match(r"(H-1B|E-3)", v)
+                 else "H-2B" if v.startswith("H-2B") else "CW-1" if v.startswith("CW-1") else None)
+    months = (((data.get("disclosures") or {}).get(program) or {}).get("queues") or {}).get(queue) if queue else None
+    if not months:
+        return None
+    month = decided[:7] if isinstance(decided, str) else None
+    entry = next((m for m in months if m["month"] == month), None)
+    timing: dict[str, Any] = {"queue": queue, "decidedMonth": month, "daysReceiptToDecision": elapsed,
+                              "coverage": {"from": months[0]["month"], "to": months[-1]["month"]}, "decidedThatMonth": entry}
+    if not entry or entry.get("p50") is None:
+        return timing
+    position = ("fastest tenth" if elapsed < entry["p10"] else "faster than about three in four" if elapsed < entry["p25"]
+                else "middle half" if elapsed <= entry["p75"] else "slower than about three in four" if elapsed <= entry["p90"]
+                else "slowest tenth")
+    timing.update({"position": position + " of cases decided that month", "daysVsMedian": elapsed - entry["p50"]})
+    return timing
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_processing_times(
+    case_type: CaseType = "perm",
+    filed_date: str = "",
+    wage_source: Literal["oews", "nonOews"] = "oews",
+    months: int = 12,
+) -> dict[str, Any]:
+    """How long DOL takes on PERM and prevailing wage (PWD) cases, and an estimate for one case.
+
+    case_type: "perm", or a PWD request by the case it is for: "pwd-perm", "pwd-h1b", "pwd-h2b", "pwd-cw1".
+    Returns what DOL's FLAG processing-times page says now (for PWD, the receipt month it is working on
+    and requests still waiting by receipt month; for PERM, average analyst-review days), and days from
+    receipt to decision of cases in DOL's disclosure files: the last year pooled and the last N decision
+    months (10th-90th percentiles; PERM also counts denials).
+    filed_date (YYYY-MM-DD, the date DOL received the case) adds an estimate: when cases filed then were
+    typically decided, whether it is overdue, and DOL's own position for that receipt month.
+    wage_source: for PWD, "oews" (OEWS wage survey) or "nonOews" (another wage source).
+    Estimates only, from public figures; for a case's actual status see DOL's FLAG case status search.
+    """
+    if case_type not in CASE_TYPES:
+        return {"error": f"case_type must be one of {', '.join(CASE_TYPES)}."}
+    data = await _get("/api/processing-times")
+    if not isinstance(data, dict) or "error" in data:
+        return data
+    kind = CASE_TYPES[case_type]
+    program, queue = kind["program"], kind["queue"]
+    flag = (data.get("flag") or {}).get(program) or {}
+    if program == "pwd":
+        pick = lambda key: next((r for r in flag.get(key) or [] if r.get("queue") == queue), None)
+        dol_now = {"asOf": flag.get("asOf"), "processing": pick("queues"), "redeterminations": pick("redeterminations"),
+                   "centerDirectorReviews": pick("centerDirectorReviews"),
+                   "stillWaitingByReceiptMonth": (pick("remaining") or {}).get("months")}
+    else:
+        dol_now = flag
+    disclosed = (data.get("disclosures") or {}).get(program) or {}
+    recent = disclosed.get("recent") or {}
+    result: dict[str, Any] = {
+        "caseType": kind["label"],
+        "dolNow": dol_now,
+        "disclosures": {
+            "latestDecision": disclosed.get("latestDecision"),
+            "lastYear": {"from": recent.get("from"), "to": recent.get("to"), **((recent.get("queues") or {}).get(queue) or {})},
+            "byDecisionMonth": ((disclosed.get("queues") or {}).get(queue) or [])[-max(1, months):],
+            "note": f"Days from receipt to decision; months with fewer than {(data.get('disclosures') or {}).get('minCases')} "
+                    "measured cases have no percentiles.",
+        },
+        "source": data.get("source"),
+    }
+    if filed_date.strip():
+        result["estimate"] = _processing_estimate(data, case_type, filed_date.strip(), wage_source, dt.date.today().isoformat())
+    return result
+
+
+# ── Visa Bulletin and green card timeline ────────────────────────────────────
+
+VB_CATEGORIES: dict[str, dict[str, Any]] = {
+    "EB1": {"label": "EB-1: priority workers", "perm": False},
+    "EB2": {"label": "EB-2: advanced degree or exceptional ability", "perm": True},
+    "EB3": {"label": "EB-3: skilled worker or professional", "perm": True},
+    "EW": {"label": "EB-3: other workers", "perm": True},
+}
+VB_COUNTRIES = {
+    "ALL": "All other countries", "CN": "China (mainland-born)", "IN": "India", "MX": "Mexico",
+    "PH": "Philippines", "ESGH": "El Salvador, Guatemala and Honduras", "VN": "Vietnam",
+}
+VB_ALIASES = {
+    "eb1": "EB1", "eb2": "EB2", "eb3": "EB3", "eb3-other": "EW", "ew": "EW", "eb3 other": "EW",
+    "all": "ALL", "row": "ALL", "china": "CN", "india": "IN", "mexico": "MX", "philippines": "PH",
+    "central-america": "ESGH", "vietnam": "VN",
+}
+
+
+def _vb_key(value: str, keys: dict[str, Any], default: str) -> str | None:
+    value = value.strip()
+    if not value:
+        return default
+    key = VB_ALIASES.get(value.lower(), value.upper().replace("-", ""))
+    return key if key in keys else None
+
+
+def _cutoff_of(entry: dict[str, Any] | None, chart: str, category: str, country: str) -> Any:
+    """A month's cutoff; a country without its own column is charged to all other countries. None if absent."""
+    row = ((entry or {}).get(chart) or {}).get(category)
+    if not row:
+        return None
+    if country in row:
+        return row[country]
+    return None if country in (entry.get("columns") or []) else row.get("ALL")
+
+
+def _series_of(data: dict[str, Any], chart: str, category: str, country: str) -> list[dict[str, Any]]:
+    points = ({"month": e["month"], "value": _cutoff_of(e, chart, category, country)} for e in data.get("months") or [])
+    return [p for p in points if p["value"] is not None]
+
+
+def _is_current(value: Any, pd: str) -> bool:
+    return value == "C" or (bool(_day(value)) and pd < value)
+
+
+def _pace_of(points: list[dict[str, Any]], window: int) -> dict[str, Any] | None:
+    dated = [p for p in points if _day(p["value"])]
+    if not dated:
+        return None
+    end = dated[-1]
+    start = next(p for p in dated if _month_number(p["month"]) >= _month_number(end["month"]) - window)
+    months = _month_number(end["month"]) - _month_number(start["month"])
+    if months < window / 2:
+        return None
+    return {"windowMonths": window, "from": start, "to": end, "months": months,
+            "daysPerMonth": _days_between(start["value"], end["value"]) / months}
+
+
+def _reach_at(pace: dict[str, Any] | None, pd: str) -> dict[str, Any] | None:
+    if not pace:
+        return None
+    remaining = _days_between(pace["to"]["value"], pd)
+    if remaining < 0:
+        return {"month": pace["to"]["month"], "months": 0, "pace": pace}
+    if pace["daysPerMonth"] <= 0:
+        return {"month": None, "months": None, "stalled": True, "pace": pace}
+    months = math.ceil(remaining / pace["daysPerMonth"])
+    if months > 600:
+        return {"month": None, "months": months, "tooFar": True, "pace": pace}
+    return {"month": _month_of(_month_number(pace["to"]["month"]) + months), "months": months, "pace": pace}
+
+
+def _fiscal_year(month: str) -> int:
+    return int(month[:4]) + (1 if int(month[5:7]) >= 10 else 0)
+
+
+def _green_card_timeline(data: dict[str, Any], processing: dict[str, Any] | None, category: str, country: str,
+                         pd: str, today: str) -> dict[str, Any]:
+    if not _day(pd):
+        return {"error": "priority_date must be a full date, YYYY-MM-DD."}
+    if pd > today:
+        return {"error": "priority_date must be on or before today."}
+    if pd < "1990-01-01":
+        return {"error": "priority_date must be in 1990 or later."}
+    newest = (data.get("months") or [None])[-1]
+    if not newest:
+        return {"error": "No Visa Bulletin months are available."}
+    designated = next(({"chart": c, "value": v} for c in ("final", "filing", "unknown")
+                       if (v := _cutoff_of(newest, c, category, country)) is not None), None)
+    final_points = _series_of(data, "final", category, country)
+    final = None
+    if final_points:
+        latest = final_points[-1]
+        known = next((p for p in reversed(final_points) if p["value"] != "U"), None) if latest["value"] == "U" else latest
+        final = {**latest, "known": known, "current": _is_current(known["value"], pd) if known else False,
+                 "stale": latest["month"] != newest["month"],
+                 "earlierFiscalYear": _fiscal_year(latest["month"]) < _fiscal_year(newest["month"])}
+    result: dict[str, Any] = {
+        "priorityDate": pd, "today": today, "daysWaited": _days_between(pd, today),
+        "bulletinMonth": newest["month"], "bulletinUrl": newest.get("bulletinUrl"),
+        "canFileAdjustmentNow": designated and {**designated, "current": _is_current(designated["value"], pd),
+                                                "chartMeaning": "final = Final Action Dates, filing = Dates for Filing, "
+                                                                "the chart USCIS designated for filing this month"},
+        "finalAction": final, "finalActionReach": [],
+    }
+    if final and final["known"] and not final["current"] and _day(final["known"]["value"]):
+        final["behindDays"] = _days_between(final["known"]["value"], pd)
+        reaches = [r for w in (12, 36) if (r := _reach_at(_pace_of(final_points, w), pd))]
+        # Two windows that start at the same point are the same reading.
+        result["finalActionReach"] = [r for i, r in enumerate(reaches)
+                                      if i == 0 or r["pace"]["from"]["month"] != reaches[0]["pace"]["from"]["month"]]
+    if VB_CATEGORIES[category]["perm"] and processing:
+        averages = ((processing.get("flag") or {}).get("perm") or {}).get("averageDays") or []
+        average = next((r for r in averages if re.search(r"analyst review", r.get("queue", ""), re.I) and r["periodDays"] == 30),
+                       averages[0] if averages else None)
+        if average:
+            expected = _add_days(pd, average["days"])
+            result["permStep"] = {"averageDays": average["days"], "asOf": processing["flag"]["perm"].get("averageDaysAsOf"),
+                                  "expectedDecision": expected, "past": expected <= today,
+                                  "note": "If the PERM was filed on the priority date, when DOL's recent analyst-review "
+                                          "average would decide it."}
+    result["note"] = ("Cutoff movement is a reading of the past, not a prediction: cutoffs can stand still or move back. "
+                      "A priority date is current when it is earlier than the cutoff; C means all dates are current, "
+                      "U means unavailable.")
+    return result
+
+
+def _change_of(data: dict[str, Any], chart: str, category: str, country: str, month: str) -> dict[str, Any] | None:
+    points = _series_of(data, chart, category, country)
+    index = next((i for i, p in enumerate(points) if p["month"] == month), -1)
+    if index <= 0:
+        return None
+    before, now = points[index - 1], points[index]
+    if now["value"] == before["value"]:
+        return {"months": 0, "since": before["month"]}
+    if not _day(now["value"]) or not _day(before["value"]):
+        return {"months": None, "since": before["month"], "from": before["value"]}
+    return {"months": round(_days_between(before["value"], now["value"]) / MONTH_DAYS, 1), "since": before["month"]}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_visa_bulletin(
+    category: str = "EB2",
+    country: str = "ALL",
+    months: int = 12,
+    priority_date: str = "",
+) -> dict[str, Any]:
+    """Employment-based Visa Bulletin cutoff dates, as USCIS lists them each month, and a green card
+    timeline for one priority date.
+
+    category: "EB1", "EB2", "EB3" or "EW" (EB-3 other workers). country of birth: "ALL" (all other
+    countries), "CN", "IN", "MX", "PH", "ESGH" (El Salvador, Guatemala, Honduras) or "VN"; names like
+    "india" also work. Returns the newest month's cutoffs for every category and country, then the chosen
+    category and country's cutoffs over the last N months on both charts: final (Final Action Dates, when
+    a green card can be approved) and filing (Dates for Filing). USCIS's page for a month copies the one
+    chart it designates for filing adjustment of status, so a month may have only one.
+    priority_date (YYYY-MM-DD, usually the PERM filing date) adds a timeline: whether adjustment can be
+    filed now, how far Final Action Dates are behind, when they would reach the date at the pace of the
+    last 1 and 3 years, and for EB-2/EB-3 when DOL's current PERM average would decide a PERM filed then.
+    """
+    cat = _vb_key(category, VB_CATEGORIES, "EB2")
+    ctry = _vb_key(country, VB_COUNTRIES, "ALL")
+    if not cat or not ctry:
+        return {"error": f"category must be one of {', '.join(VB_CATEGORIES)}; country one of {', '.join(VB_COUNTRIES)}."}
+    data = await _get("/api/visa-bulletin")
+    if not isinstance(data, dict) or "error" in data:
+        return data
+    all_months = data.get("months") or []
+    if not all_months:
+        return {"error": "No Visa Bulletin months are available yet.", "source": data.get("source")}
+    newest = all_months[-1]
+    history = []
+    for entry in all_months[-max(1, months):]:
+        row = {"month": entry["month"]}
+        for chart in ("final", "filing", "unknown"):
+            value = _cutoff_of(entry, chart, cat, ctry)
+            if value is not None:
+                row[chart] = value
+        history.append(row)
+    result: dict[str, Any] = {
+        "category": {"key": cat, "label": VB_CATEGORIES[cat]["label"]},
+        "country": {"key": ctry, "label": VB_COUNTRIES[ctry]},
+        "newest": {k: newest.get(k) for k in ("month", "columns", "final", "filing", "unknown", "bulletinUrl", "url")},
+        "changeFromPreviousMonth": {chart: _change_of(data, chart, cat, ctry, newest["month"]) for chart in ("final", "filing")},
+        "history": history,
+        "source": data.get("source"),
+    }
+    if priority_date.strip():
+        processing = await _get("/api/processing-times") if VB_CATEGORIES[cat]["perm"] else None
+        if isinstance(processing, dict) and "error" in processing:
+            processing = None
+        result["timeline"] = _green_card_timeline(data, processing, cat, ctry, priority_date.strip(), dt.date.today().isoformat())
+    return result
 
 
 if __name__ == "__main__":
